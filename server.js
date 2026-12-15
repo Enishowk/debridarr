@@ -218,18 +218,8 @@ const unlockLink = async (link) => {
   }
 };
 
-app.post("/unlock", sameOrigin, async (req, res) => {
-  const links = req.body.links;
-  if (!Array.isArray(links) || !links.every((l) => typeof l === "string")) {
-    return res.status(400).json({ error: "links must be an array of strings" });
-  }
-  if (links.length > MAX_UNLOCK_LINKS) {
-    return res
-      .status(400)
-      .json({ error: `Too many links, maximum is ${MAX_UNLOCK_LINKS}` });
-  }
-
-  // Unlock in parallel with a concurrency limit, results keep the links order
+// Unlock in parallel with a concurrency limit, results keep the links order
+const unlockLinks = async (links) => {
   const results = new Array(links.length);
   let nextIndex = 0;
   const worker = async () => {
@@ -241,8 +231,94 @@ app.post("/unlock", sameOrigin, async (req, res) => {
   await Promise.all(
     Array.from({ length: Math.min(UNLOCK_CONCURRENCY, links.length) }, worker),
   );
+  return results;
+};
 
-  res.json({ results });
+app.post("/unlock", sameOrigin, async (req, res) => {
+  const links = req.body.links;
+  if (!Array.isArray(links) || !links.every((l) => typeof l === "string")) {
+    return res.status(400).json({ error: "links must be an array of strings" });
+  }
+  if (links.length > MAX_UNLOCK_LINKS) {
+    return res
+      .status(400)
+      .json({ error: `Too many links, maximum is ${MAX_UNLOCK_LINKS}` });
+  }
+
+  res.json({ results: await unlockLinks(links) });
+});
+
+const MAGNET_READY = 4;
+const MAGNET_HASH = /^[a-f0-9]{40}$|^[a-z2-7]{32}$/i;
+
+app.post("/magnet", sameOrigin, async (req, res) => {
+  const magnet = String(req.body.magnet ?? "").trim();
+  if (!magnet.startsWith("magnet:?") && !MAGNET_HASH.test(magnet)) {
+    return res.status(400).json({ error: "Invalid magnet link" });
+  }
+
+  try {
+    const data = await allDebridFetch(
+      "https://api.alldebrid.com/v4/magnet/upload",
+      { method: "POST", body: new URLSearchParams({ "magnets[]": magnet }) },
+    );
+    const uploaded = data.magnets?.[0];
+    if (!uploaded || uploaded.error) {
+      throw new Error(uploaded?.error?.message || "Magnet upload failed");
+    }
+    res.json({ id: uploaded.id, name: uploaded.name });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+
+// Files of a magnet are a tree, folders have "e" (entries), files have "l" (link)
+const flattenMagnetFiles = (nodes = []) =>
+  nodes.flatMap((node) => (node.e ? flattenMagnetFiles(node.e) : [node.l]));
+
+app.get("/magnet/:id", sameOrigin, async (req, res) => {
+  const id = req.params.id;
+  if (!/^\d+$/.test(id)) {
+    return res.status(400).json({ error: "Invalid magnet id" });
+  }
+
+  try {
+    const data = await allDebridFetch(
+      "https://api.alldebrid.com/v4.1/magnet/status",
+      { method: "POST", body: new URLSearchParams({ id }) },
+    );
+    const magnet = Array.isArray(data.magnets) ? data.magnets[0] : data.magnets;
+    if (!magnet) {
+      throw new Error("Magnet not found");
+    }
+
+    const status = {
+      name: magnet.filename,
+      status: magnet.status,
+      statusCode: magnet.statusCode,
+      size: magnet.size,
+      downloaded: magnet.downloaded,
+      downloadSpeed: magnet.downloadSpeed,
+      seeders: magnet.seeders,
+      error: magnet.statusCode > MAGNET_READY ? magnet.status : undefined,
+    };
+    if (magnet.statusCode !== MAGNET_READY) {
+      return res.json(status);
+    }
+
+    const files = await allDebridFetch(
+      "https://api.alldebrid.com/v4/magnet/files",
+      { method: "POST", body: new URLSearchParams({ "id[]": id }) },
+    );
+    const entry = files.magnets?.[0];
+    if (!entry || entry.error) {
+      throw new Error(entry?.error?.message || "Unable to get magnet files");
+    }
+    const links = flattenMagnetFiles(entry.files).filter(Boolean);
+    res.json({ ...status, results: await unlockLinks(links) });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
 });
 
 app.get("/download", sameOrigin, async (req, res) => {
